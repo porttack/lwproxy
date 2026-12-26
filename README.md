@@ -20,3 +20,17 @@ was refused. `cargo test` has unit tests for the bridge.
 The client side (the web page) must dial the proxy's own address and the upstream port, not
 the server's.
 
+### One connection per Luanti channel (experimental)
+
+A browser can open three connections for one player instead of one, so that a backlog of map blocks
+(channel 2) on one TCP connection cannot delay chat and movement (channel 0) on another. Each connection
+says which channel it carries and which player it belongs to, by a random token:
+
+    DIALCH <port> <token> <channel>      ->  DIALCH OK
+
+The token is 16 to 64 letters and digits that the client makes up. The first connection with a token opens
+the player's UDP socket to the upstream server, and the others share it. The proxy sends each datagram
+from the server to the connection that owns its channel (the byte at offset 6 of every Luanti packet),
+or to any attached connection if the owner is not there. The proxy's web client does not do this yet.
+`tools/synth` in luanti-classroom has a client that does (`--ws3`).
+

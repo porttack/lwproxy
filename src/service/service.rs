@@ -108,6 +108,22 @@ impl ProxyServiceHandle {
         guard.network.dial(port, ip, relay_tx)
     }
 
+    pub async fn dial_channel(
+        &self,
+        port: u16,
+        token: &str,
+        channel: u8,
+        relay_tx: UnboundedSender<Bytes>,
+    ) -> anyhow::Result<ProxyLease> {
+        match Settings::get().upstream.iter().find(|u| u.port == port) {
+            Some(up) => {
+                log::info!("DIALCH {} channel {} bridged to {}", port, channel, up.target);
+                upstream::connect_channel(up.target, token, channel, relay_tx).await
+            }
+            None => anyhow::bail!("Nothing is open on that port"),
+        }
+    }
+
     pub async fn route(
         &self,
         addr: SocketAddr,

@@ -163,6 +163,177 @@ impl Drop for UpstreamHandler {
     }
 }
 
+// ------------------------------------------------------------------ one connection per Luanti channel
+//
+// A browser may open three connections instead of one, one for each of Luanti's three channels
+// (0 for movement and chat, 1 for setup, 2 for map blocks), so that a backlog of map blocks on one
+// connection cannot delay a chat reply on another. The proxy sees the three as one player: they
+// present the same random token with DIALCH, and share one UDP socket to the server. A datagram from
+// the server goes to the connection that owns its channel, which is the byte at offset 6 of every
+// Luanti packet. Datagrams from any of the three go out through the shared socket.
+
+const CHANNELS: usize = 3;
+
+struct Session {
+    token: String,
+    out: mpsc::Sender<Bytes>,
+    relays: Arc<std::sync::Mutex<[Option<UnboundedSender<Bytes>>; CHANNELS]>>,
+    reader: JoinHandle<()>,
+    writer: JoinHandle<()>,
+    attached: AtomicUsize,
+    live: Arc<AtomicBool>,
+}
+
+static SESSIONS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Arc<Session>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Attach a connection as `channel` of the session `token`, creating the session (and its UDP socket
+/// to `target`) if this is the first. Fails if that channel of the session is already attached.
+pub async fn connect_channel(
+    target: SocketAddr,
+    token: &str,
+    channel: u8,
+    relay: UnboundedSender<Bytes>,
+) -> anyhow::Result<ProxyLease> {
+    anyhow::ensure!((channel as usize) < CHANNELS, "No such channel");
+    anyhow::ensure!(
+        (16..=64).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_alphanumeric()),
+        "Bad session token"
+    );
+    let existing = SESSIONS.lock().unwrap().get(token).cloned();
+    let session = match existing {
+        Some(s) => s,
+        None => {
+            if OPEN_LINKS.fetch_add(1, Ordering::Relaxed) >= MAX_LINKS {
+                OPEN_LINKS.fetch_sub(1, Ordering::Relaxed);
+                anyhow::bail!("Too many links to the upstream server ({} open)", MAX_LINKS);
+            }
+            let made = match open_session(target, token).await {
+                Ok(s) => s,
+                Err(err) => {
+                    OPEN_LINKS.fetch_sub(1, Ordering::Relaxed);
+                    return Err(err);
+                }
+            };
+            let mut map = SESSIONS.lock().unwrap();
+            match map.get(token) {
+                // another connection of the same session won the race: use its session
+                Some(winner) => {
+                    made.reader.abort();
+                    made.writer.abort();
+                    OPEN_LINKS.fetch_sub(1, Ordering::Relaxed);
+                    winner.clone()
+                }
+                None => {
+                    map.insert(token.to_string(), made.clone());
+                    made
+                }
+            }
+        }
+    };
+    {
+        let mut relays = session.relays.lock().unwrap();
+        anyhow::ensure!(relays[channel as usize].is_none(), "That channel is already attached");
+        relays[channel as usize] = Some(relay);
+    }
+    session.attached.fetch_add(1, Ordering::Relaxed);
+    Ok(ProxyLease::new(ChannelHandler { session, channel, released: AtomicBool::new(false) }))
+}
+
+async fn open_session(target: SocketAddr, token: &str) -> anyhow::Result<Arc<Session>> {
+    let local: SocketAddr = if target.is_ipv4() { "0.0.0.0:0".parse()? } else { "[::]:0".parse()? };
+    let socket = Arc::new(UdpSocket::bind(local).await?);
+    socket.connect(target).await?;
+    let live = Arc::new(AtomicBool::new(true));
+    let (out, mut queue) = mpsc::channel::<Bytes>(OUT_QUEUE);
+    let writer = {
+        let socket = socket.clone();
+        tokio::spawn(async move {
+            while let Some(data) = queue.recv().await {
+                if let Err(err) = socket.send(&data).await {
+                    log::info!("Upstream {}: send failed ({})", target, err);
+                }
+            }
+        })
+    };
+    // The reader needs the session's relays, which belong to the Session being built, so they are shared.
+    let relays: Arc<std::sync::Mutex<[Option<UnboundedSender<Bytes>>; CHANNELS]>> = Arc::new(Default::default());
+    let reader = {
+        let relays = relays.clone();
+        let live = live.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; MAX_DATAGRAM];
+            loop {
+                match socket.recv(&mut buf).await {
+                    Ok(n) => {
+                        let ch = if n > 6 && (buf[6] as usize) < CHANNELS { buf[6] as usize } else { 0 };
+                        let mut r = relays.lock().unwrap();
+                        // the owner of the channel; if that connection is not there, any attached one
+                        let pick = if r[ch].is_some() { Some(ch) } else { (0..CHANNELS).find(|i| r[*i].is_some()) };
+                        if let Some(i) = pick {
+                            if r[i].as_ref().unwrap().send(Bytes::copy_from_slice(&buf[..n])).is_err() {
+                                r[i] = None;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        log::info!("Upstream {}: receive failed ({})", target, err);
+                        break;
+                    }
+                }
+            }
+            live.store(false, Ordering::Relaxed);
+        })
+    };
+    Ok(Arc::new(Session { token: token.to_string(), out, relays, reader, writer, attached: AtomicUsize::new(0), live }))
+}
+
+struct ChannelHandler {
+    session: Arc<Session>,
+    channel: u8,
+    released: AtomicBool,
+}
+
+impl ChannelHandler {
+    fn release(&self) {
+        if self.released.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        self.session.relays.lock().unwrap()[self.channel as usize] = None;
+        if self.session.attached.fetch_sub(1, Ordering::Relaxed) == 1 {
+            // the last of the player's connections
+            self.session.reader.abort();
+            self.session.writer.abort();
+            self.session.live.store(false, Ordering::Relaxed);
+            SESSIONS.lock().unwrap().remove(&self.session.token);
+            OPEN_LINKS.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl LeaseHandler for ChannelHandler {
+    fn send(&self, data: Bytes) -> anyhow::Result<()> {
+        if data.len() > MAX_DATAGRAM {
+            return Ok(());
+        }
+        let _ = self.session.out.try_send(data);
+        Ok(())
+    }
+    fn close(&self) -> anyhow::Result<()> {
+        self.release();
+        Ok(())
+    }
+    fn is_live(&self) -> bool {
+        self.session.live.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for ChannelHandler {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,6 +397,65 @@ mod tests {
         assert_eq!(&got[..], b"to a");
         assert!(tokio::time::timeout(Duration::from_millis(300), rx_b.recv()).await.is_err());
         drop((a, b));
+    }
+
+    /// A datagram's channel is the byte at offset 6. Each of a player's three connections gets only its own.
+    #[tokio::test]
+    async fn channels_are_routed_by_the_header_byte() {
+        let _turn = ONE_AT_A_TIME.lock().await;
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = server.local_addr().unwrap();
+        let token = "aaaaaaaaaaaaaaaaaaaaaaaa";
+        let (tx0, mut rx0) = unbounded_channel();
+        let (tx2, mut rx2) = unbounded_channel();
+        let c0 = connect_channel(target, token, 0, tx0).await.unwrap();
+        let c2 = connect_channel(target, token, 2, tx2).await.unwrap();
+
+        // both connections reach the server from the same address
+        c0.send(Bytes::from_static(b"\x4f\x45\x74\x03\0\x01\0from0")).unwrap();
+        c2.send(Bytes::from_static(b"\x4f\x45\x74\x03\0\x01\x02from2")).unwrap();
+        let mut buf = [0u8; 64];
+        let (n1, a1) = tokio::time::timeout(Duration::from_secs(2), server.recv_from(&mut buf)).await.unwrap().unwrap();
+        let first = buf[..n1].to_vec();
+        let (n2, a2) = tokio::time::timeout(Duration::from_secs(2), server.recv_from(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(a1, a2, "one UDP socket for the whole session");
+        assert!(first.ends_with(b"from0") || buf[..n2].ends_with(b"from0"));
+
+        // the server's replies go to the connection that owns the channel
+        server.send_to(b"\x4f\x45\x74\x03\0\x01\x02to-two", a1).await.unwrap();
+        server.send_to(b"\x4f\x45\x74\x03\0\x01\0to-zero", a1).await.unwrap();
+        let got2 = tokio::time::timeout(Duration::from_secs(2), rx2.recv()).await.unwrap().unwrap();
+        let got0 = tokio::time::timeout(Duration::from_secs(2), rx0.recv()).await.unwrap().unwrap();
+        assert!(got2.ends_with(b"to-two") && got0.ends_with(b"to-zero"));
+        assert!(tokio::time::timeout(Duration::from_millis(200), rx0.recv()).await.is_err(), "channel 0 saw nothing else");
+        drop((c0, c2));
+    }
+
+    /// The same channel cannot be attached twice, a channel outside 0..2 is refused, and the slot
+    /// comes back only when the last connection of the session goes.
+    #[tokio::test]
+    async fn sessions_are_checked_and_cleaned_up() {
+        let _turn = ONE_AT_A_TIME.lock().await;
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = server.local_addr().unwrap();
+        let before = OPEN_LINKS.load(Ordering::Relaxed);
+        let token = "bbbbbbbbbbbbbbbbbbbbbbbb";
+        let (a, _ra) = unbounded_channel();
+        let (b, _rb) = unbounded_channel();
+        let (c, _rc) = unbounded_channel();
+        let (d, _rd) = unbounded_channel();
+        let l0 = connect_channel(target, token, 0, a).await.unwrap();
+        assert!(connect_channel(target, token, 0, b).await.is_err(), "channel 0 is taken");
+        assert!(connect_channel(target, token, 3, c).await.is_err(), "no channel 3");
+        assert!(connect_channel(target, "short", 1, d).await.is_err(), "token too short");
+        assert_eq!(OPEN_LINKS.load(Ordering::Relaxed), before + 1, "one session is one slot");
+        let (e, _re) = unbounded_channel();
+        let l1 = connect_channel(target, token, 1, e).await.unwrap();
+        assert_eq!(OPEN_LINKS.load(Ordering::Relaxed), before + 1);
+        drop(l0);
+        assert_eq!(OPEN_LINKS.load(Ordering::Relaxed), before + 1, "one connection is still there");
+        drop(l1);
+        assert_eq!(OPEN_LINKS.load(Ordering::Relaxed), before, "the last one frees the slot");
     }
 
     /// Closing a link gives its slot back.

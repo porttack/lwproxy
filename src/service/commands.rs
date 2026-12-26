@@ -203,6 +203,31 @@ impl<'a> CommandProcessor<'a> {
                     }
                 }
             }
+            // One connection of three that make up one player: DIALCH <port> <token> <channel>.
+            // Each carries one Luanti channel. After DIALCH OK the link carries bare datagrams.
+            Some(&"DIALCH") => {
+                if relay_tx.is_none() {
+                    anyhow::bail!("DIALCH command with missing relay");
+                }
+                if tokens.len() != 4 {
+                    anyhow::bail!("Bad args to DIALCH");
+                }
+                let port: u16 = tokens[1].parse().context("Bad port in DIALCH")?;
+                let channel: u8 = tokens[3].parse().context("Bad channel in DIALCH")?;
+                let relay = relay_tx.as_ref().unwrap().clone();
+                match self.service.dial_channel(port, tokens[2], channel, relay).await {
+                    Ok(lease) => {
+                        relay_tx.take();
+                        new_lease = Some(lease);
+                        relay_udp = true;
+                        response = format!("DIALCH OK");
+                    }
+                    Err(err) => {
+                        log::info!("C{}: DIALCH refused ({})", self.client.id(), err);
+                        response = format!("DIALCH FAILED");
+                    }
+                }
+            }
             Some(&"BIND") => {
                 if relay_tx.is_none() {
                     anyhow::bail!("BIND command with missing relay");
