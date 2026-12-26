@@ -27,6 +27,12 @@ pub struct ServeConfig {
 pub struct UpstreamConfig {
     pub port: u16,
     pub target: SocketAddr,
+    /// Acknowledge the server's reliable packets here instead of waiting for the browser to, and
+    /// drop the copies it sends when an acknowledgement is slow. Set it only when every browser
+    /// reaches this proxy over WebSocket. WebTransport datagrams can be lost, and this would
+    /// then lose packets for good.
+    #[serde(default)]
+    pub local_acks: bool,
 }
 
 #[derive(Debug, Deserialize)]

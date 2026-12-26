@@ -34,3 +34,23 @@ from the server to the connection that owns its channel (the byte at offset 6 of
 or to any attached connection if the owner is not there. The proxy's web client does not do this yet.
 `tools/synth` in luanti-classroom has a client that does (`--ws3`).
 
+
+### Acknowledging at the proxy (experimental)
+
+Luanti resends a reliable packet when the client has not acknowledged it quickly. A WebSocket is already
+reliable, so over a slow link the resends are copies of data that is on its way, and they queue behind it.
+
+    [[upstream]]
+    port = 30000
+    target = "127.0.0.1:30000"
+    local_acks = true
+
+With `local_acks`, the proxy acknowledges the server's reliable packets itself, passes on the first copy of
+each and drops later copies, and drops the browser's own acknowledgement of anything it has already
+acknowledged. Use it only when every browser connects over WebSocket. WebTransport datagrams can be lost, and
+this would then lose packets for good. Off by default.
+
+Known gap: with nothing slowing the server down, a slow link builds a long queue inside the proxy. In a
+test with 40 clients at 1 Mbit/s each, resends fell from 122,000 to none and the bytes sent fell by 40%,
+but the latency of a chat reply was worse than before once the queue formed. It needs a limit on the queue,
+where the proxy holds back its acknowledgements and drops stale updates while the link is behind.

@@ -102,7 +102,7 @@ impl ProxyServiceHandle {
         // A port that belongs to a configured upstream server is bridged to it.
         if let Some(up) = Settings::get().upstream.iter().find(|u| u.port == port) {
             log::info!("DIAL {} from {} bridged to {}", port, ip, up.target);
-            return upstream::connect(up.target, relay_tx).await;
+            return upstream::connect(up.target, up.local_acks, relay_tx).await;
         }
         let guard = self.inner.lock().await;
         guard.network.dial(port, ip, relay_tx)
@@ -118,7 +118,7 @@ impl ProxyServiceHandle {
         match Settings::get().upstream.iter().find(|u| u.port == port) {
             Some(up) => {
                 log::info!("DIALCH {} channel {} bridged to {}", port, channel, up.target);
-                upstream::connect_channel(up.target, token, channel, relay_tx).await
+                upstream::connect_channel(up.target, up.local_acks, token, channel, relay_tx).await
             }
             None => anyhow::bail!("Nothing is open on that port"),
         }

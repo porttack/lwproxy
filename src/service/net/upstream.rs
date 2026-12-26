@@ -25,6 +25,31 @@ use tokio::task::JoinHandle;
 
 use crate::service::lease::LeaseHandler;
 use crate::service::lease::ProxyLease;
+use crate::service::net::reliable::Filter;
+
+type SharedFilter = Option<Arc<std::sync::Mutex<Filter>>>;
+
+fn new_filter(local_acks: bool) -> SharedFilter {
+    local_acks.then(|| Arc::new(std::sync::Mutex::new(Filter::default())))
+}
+
+/// What to do with a datagram from the server: whether to pass it on, after sending any
+/// acknowledgement the filter wants sent back.
+async fn from_server(filter: &SharedFilter, socket: &UdpSocket, data: &[u8]) -> bool {
+    let Some(f) = filter else { return true };
+    let (pass, ack) = f.lock().unwrap().from_server(data);
+    if let Some(ack) = ack {
+        let _ = socket.send(&ack).await;
+    }
+    pass
+}
+
+fn from_client(filter: &SharedFilter, data: &[u8]) -> bool {
+    match filter {
+        Some(f) => f.lock().unwrap().from_client(data),
+        None => true,
+    }
+}
 
 /// Same limit as the rest of the proxy. Luanti datagrams are far smaller.
 const MAX_DATAGRAM: usize = 4096;
@@ -43,6 +68,7 @@ static OPEN_LINKS: AtomicUsize = AtomicUsize::new(0);
 /// anything the server sends comes out of `relay`. Dropping the lease ends the link.
 pub async fn connect(
     target: SocketAddr,
+    local_acks: bool,
     relay: UnboundedSender<Bytes>,
 ) -> anyhow::Result<ProxyLease> {
     if OPEN_LINKS.fetch_add(1, Ordering::Relaxed) >= MAX_LINKS {
@@ -50,7 +76,7 @@ pub async fn connect(
         anyhow::bail!("Too many links to the upstream server ({} open)", MAX_LINKS);
     }
     // From here on, the handler gives the slot back when it is dropped.
-    let handler = open(target, relay).await;
+    let handler = open(target, local_acks, relay).await;
     match handler {
         Ok(h) => Ok(ProxyLease::new(h)),
         Err(err) => {
@@ -62,6 +88,7 @@ pub async fn connect(
 
 async fn open(
     target: SocketAddr,
+    local_acks: bool,
     relay: UnboundedSender<Bytes>,
 ) -> anyhow::Result<UpstreamHandler> {
     let local: SocketAddr = if target.is_ipv4() {
@@ -72,14 +99,19 @@ async fn open(
     let socket = Arc::new(UdpSocket::bind(local).await?);
     socket.connect(target).await?;
     let live = Arc::new(AtomicBool::new(true));
+    let filter = new_filter(local_acks);
     let reader = {
         let socket = socket.clone();
         let live = live.clone();
+        let filter = filter.clone();
         tokio::spawn(async move {
             let mut buf = vec![0u8; MAX_DATAGRAM];
             loop {
                 match socket.recv(&mut buf).await {
                     Ok(n) => {
+                        if !from_server(&filter, &socket, &buf[..n]).await {
+                            continue;
+                        }
                         if relay.send(Bytes::copy_from_slice(&buf[..n])).is_err() {
                             // The browser's link is gone.
                             break;
@@ -113,6 +145,7 @@ async fn open(
         reader,
         writer,
         live,
+        filter,
         released: AtomicBool::new(false),
     })
 }
@@ -122,6 +155,7 @@ struct UpstreamHandler {
     reader: JoinHandle<()>,
     writer: JoinHandle<()>,
     live: Arc<AtomicBool>,
+    filter: SharedFilter,
     /// Whether this link has given back its slot in OPEN_LINKS.
     released: AtomicBool,
 }
@@ -140,6 +174,9 @@ impl UpstreamHandler {
 impl LeaseHandler for UpstreamHandler {
     fn send(&self, data: Bytes) -> anyhow::Result<()> {
         if data.len() > MAX_DATAGRAM {
+            return Ok(());
+        }
+        if !from_client(&self.filter, &data) {
             return Ok(());
         }
         // UDP is allowed to lose a datagram. If the queue is full, drop this one.
@@ -182,6 +219,7 @@ struct Session {
     writer: JoinHandle<()>,
     attached: AtomicUsize,
     live: Arc<AtomicBool>,
+    filter: SharedFilter,
 }
 
 static SESSIONS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Arc<Session>>>> =
@@ -191,6 +229,7 @@ static SESSIONS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<
 /// to `target`) if this is the first. Fails if that channel of the session is already attached.
 pub async fn connect_channel(
     target: SocketAddr,
+    local_acks: bool,
     token: &str,
     channel: u8,
     relay: UnboundedSender<Bytes>,
@@ -208,7 +247,7 @@ pub async fn connect_channel(
                 OPEN_LINKS.fetch_sub(1, Ordering::Relaxed);
                 anyhow::bail!("Too many links to the upstream server ({} open)", MAX_LINKS);
             }
-            let made = match open_session(target, token).await {
+            let made = match open_session(target, local_acks, token).await {
                 Ok(s) => s,
                 Err(err) => {
                     OPEN_LINKS.fetch_sub(1, Ordering::Relaxed);
@@ -240,7 +279,7 @@ pub async fn connect_channel(
     Ok(ProxyLease::new(ChannelHandler { session, channel, released: AtomicBool::new(false) }))
 }
 
-async fn open_session(target: SocketAddr, token: &str) -> anyhow::Result<Arc<Session>> {
+async fn open_session(target: SocketAddr, local_acks: bool, token: &str) -> anyhow::Result<Arc<Session>> {
     let local: SocketAddr = if target.is_ipv4() { "0.0.0.0:0".parse()? } else { "[::]:0".parse()? };
     let socket = Arc::new(UdpSocket::bind(local).await?);
     socket.connect(target).await?;
@@ -258,14 +297,19 @@ async fn open_session(target: SocketAddr, token: &str) -> anyhow::Result<Arc<Ses
     };
     // The reader needs the session's relays, which belong to the Session being built, so they are shared.
     let relays: Arc<std::sync::Mutex<[Option<UnboundedSender<Bytes>>; CHANNELS]>> = Arc::new(Default::default());
+    let filter = new_filter(local_acks);
     let reader = {
         let relays = relays.clone();
         let live = live.clone();
+        let filter = filter.clone();
         tokio::spawn(async move {
             let mut buf = vec![0u8; MAX_DATAGRAM];
             loop {
                 match socket.recv(&mut buf).await {
                     Ok(n) => {
+                        if !from_server(&filter, &socket, &buf[..n]).await {
+                            continue;
+                        }
                         let ch = if n > 6 && (buf[6] as usize) < CHANNELS { buf[6] as usize } else { 0 };
                         let mut r = relays.lock().unwrap();
                         // the owner of the channel; if that connection is not there, any attached one
@@ -285,7 +329,7 @@ async fn open_session(target: SocketAddr, token: &str) -> anyhow::Result<Arc<Ses
             live.store(false, Ordering::Relaxed);
         })
     };
-    Ok(Arc::new(Session { token: token.to_string(), out, relays, reader, writer, attached: AtomicUsize::new(0), live }))
+    Ok(Arc::new(Session { token: token.to_string(), out, relays, reader, writer, attached: AtomicUsize::new(0), live, filter }))
 }
 
 struct ChannelHandler {
@@ -314,6 +358,9 @@ impl ChannelHandler {
 impl LeaseHandler for ChannelHandler {
     fn send(&self, data: Bytes) -> anyhow::Result<()> {
         if data.len() > MAX_DATAGRAM {
+            return Ok(());
+        }
+        if !from_client(&self.session.filter, &data) {
             return Ok(());
         }
         let _ = self.session.out.try_send(data);
@@ -345,13 +392,59 @@ mod tests {
 
     /// A fake server on a real UDP socket: what the browser sends arrives there, and what
     /// it answers comes back down the relay.
+    /// With local acknowledgements on, the proxy answers the server's reliable packets itself,
+    /// passes a repeated packet on only once, and keeps the browser's acknowledgement to itself.
+    #[tokio::test]
+    async fn reliable_packets_are_acknowledged_here() {
+        let _turn = ONE_AT_A_TIME.lock().await;
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = server.local_addr().unwrap();
+        let (tx, mut rx) = unbounded_channel();
+        let lease = connect(target, true, tx).await.unwrap();
+        lease.send(Bytes::from_static(b"open the link")).unwrap();
+        let mut buf = [0u8; 64];
+        let (_, from) = server.recv_from(&mut buf).await.unwrap();
+
+        let head = [0x4f, 0x45, 0x74, 0x03, 0, 1];
+        let peer = [&head[..], &[0, 3, 0xff, 0xdc, 0, 1, 0, 9]].concat(); // peer id 9, channel 0, seq 65500
+        let data = [&head[..], &[2, 3, 0, 7, 1, 0x32]].concat(); // channel 2, seq 7
+        for d in [&peer, &data, &data] {
+            server.send_to(d, from).await.unwrap();
+        }
+        let mut acks = Vec::new();
+        for _ in 0..3 {
+            let (n, _) = tokio::time::timeout(Duration::from_secs(2), server.recv_from(&mut buf))
+                .await
+                .expect("no acknowledgement")
+                .unwrap();
+            acks.push(buf[..n].to_vec());
+        }
+        let ack = |ch: u8, hi: u8, lo: u8| vec![0x4f, 0x45, 0x74, 0x03, 0, 9, ch, 0, 0, hi, lo];
+        assert_eq!(acks[0], ack(0, 0xff, 0xdc));
+        assert_eq!(acks[1], ack(2, 0, 7));
+        assert_eq!(acks[2], ack(2, 0, 7), "a copy is acknowledged again");
+
+        // the browser sees the peer id packet and one copy of the data
+        let first = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+        assert_eq!(&first[..], &peer[..]);
+        assert_eq!(&second[..], &data[..]);
+        assert!(tokio::time::timeout(Duration::from_millis(200), rx.recv()).await.is_err(), "no third packet");
+
+        // the browser's own acknowledgement of that data goes nowhere; a different one does
+        lease.send(Bytes::from(vec![0x4f, 0x45, 0x74, 0x03, 0, 9, 2, 0, 0, 0, 7])).unwrap();
+        lease.send(Bytes::from(vec![0x4f, 0x45, 0x74, 0x03, 0, 9, 2, 0, 0, 0, 8])).unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), server.recv_from(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(&buf[n - 2..n], &[0, 8]);
+    }
+
     #[tokio::test]
     async fn datagrams_go_both_ways() {
         let _turn = ONE_AT_A_TIME.lock().await;
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let target = server.local_addr().unwrap();
         let (tx, mut rx) = unbounded_channel();
-        let lease = connect(target, tx).await.unwrap();
+        let lease = connect(target, false, tx).await.unwrap();
 
         lease.send(Bytes::from_static(b"hello server")).unwrap();
         let mut buf = [0u8; 64];
@@ -378,8 +471,8 @@ mod tests {
         let target = server.local_addr().unwrap();
         let (tx_a, mut rx_a) = unbounded_channel();
         let (tx_b, mut rx_b) = unbounded_channel();
-        let a = connect(target, tx_a).await.unwrap();
-        let b = connect(target, tx_b).await.unwrap();
+        let a = connect(target, false, tx_a).await.unwrap();
+        let b = connect(target, false, tx_b).await.unwrap();
 
         a.send(Bytes::from_static(b"from a")).unwrap();
         b.send(Bytes::from_static(b"from b")).unwrap();
@@ -408,8 +501,8 @@ mod tests {
         let token = "aaaaaaaaaaaaaaaaaaaaaaaa";
         let (tx0, mut rx0) = unbounded_channel();
         let (tx2, mut rx2) = unbounded_channel();
-        let c0 = connect_channel(target, token, 0, tx0).await.unwrap();
-        let c2 = connect_channel(target, token, 2, tx2).await.unwrap();
+        let c0 = connect_channel(target, false, token, 0, tx0).await.unwrap();
+        let c2 = connect_channel(target, false, token, 2, tx2).await.unwrap();
 
         // both connections reach the server from the same address
         c0.send(Bytes::from_static(b"\x4f\x45\x74\x03\0\x01\0from0")).unwrap();
@@ -444,13 +537,13 @@ mod tests {
         let (b, _rb) = unbounded_channel();
         let (c, _rc) = unbounded_channel();
         let (d, _rd) = unbounded_channel();
-        let l0 = connect_channel(target, token, 0, a).await.unwrap();
-        assert!(connect_channel(target, token, 0, b).await.is_err(), "channel 0 is taken");
-        assert!(connect_channel(target, token, 3, c).await.is_err(), "no channel 3");
-        assert!(connect_channel(target, "short", 1, d).await.is_err(), "token too short");
+        let l0 = connect_channel(target, false, token, 0, a).await.unwrap();
+        assert!(connect_channel(target, false, token, 0, b).await.is_err(), "channel 0 is taken");
+        assert!(connect_channel(target, false, token, 3, c).await.is_err(), "no channel 3");
+        assert!(connect_channel(target, false, "short", 1, d).await.is_err(), "token too short");
         assert_eq!(OPEN_LINKS.load(Ordering::Relaxed), before + 1, "one session is one slot");
         let (e, _re) = unbounded_channel();
-        let l1 = connect_channel(target, token, 1, e).await.unwrap();
+        let l1 = connect_channel(target, false, token, 1, e).await.unwrap();
         assert_eq!(OPEN_LINKS.load(Ordering::Relaxed), before + 1);
         drop(l0);
         assert_eq!(OPEN_LINKS.load(Ordering::Relaxed), before + 1, "one connection is still there");
@@ -466,7 +559,7 @@ mod tests {
         let target = server.local_addr().unwrap();
         let before = OPEN_LINKS.load(Ordering::Relaxed);
         let (tx, _rx) = unbounded_channel();
-        let lease = connect(target, tx).await.unwrap();
+        let lease = connect(target, false, tx).await.unwrap();
         assert_eq!(OPEN_LINKS.load(Ordering::Relaxed), before + 1);
         drop(lease);
         assert_eq!(OPEN_LINKS.load(Ordering::Relaxed), before);
