@@ -33,6 +33,14 @@ pub struct UpstreamConfig {
     /// then lose packets for good.
     #[serde(default)]
     pub local_acks: bool,
+    /// With `local_acks`: when more than this many kilobytes are waiting for a browser's link, hold
+    /// back acknowledgements and drop unreliable packets until it has gone down.
+    #[serde(default = "default_queue_kb")]
+    pub queue_kb: usize,
+}
+
+fn default_queue_kb() -> usize {
+    128
 }
 
 #[derive(Debug, Deserialize)]
@@ -137,5 +145,11 @@ impl ServeConfig {
             .context("failed to read private key")?
             .context("empty private key")?;
         Ok(TLSCert { chain, key })
+    }
+}
+
+impl UpstreamConfig {
+    pub fn options(&self) -> crate::service::net::upstream::Options {
+        crate::service::net::upstream::Options { local_acks: self.local_acks, queue_kb: self.queue_kb }
     }
 }
