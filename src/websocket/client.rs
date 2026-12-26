@@ -68,7 +68,18 @@ impl WebSocketClientRunner {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        let ws_stream = tokio_tungstenite::accept_async(stream).await?;
+        // With a site folder, a request that is not a WebSocket upgrade is a page request.
+        let settings = crate::settings::Settings::get();
+        let mut pre = Vec::new();
+        if let Some(root) = &settings.site_dir {
+            pre = super::site::read_head(stream).await?;
+            if !super::site::is_websocket(&pre) {
+                super::site::serve(root, &settings.site_index, &pre, stream).await?;
+                return Ok(());
+            }
+        }
+        let ws_stream =
+            tokio_tungstenite::accept_async(super::site::Rewind::new(pre, &mut *stream)).await?;
         let (mut writer, mut reader) = ws_stream.split();
         let (relay_tx, mut relay_rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
         self.relay_tx = Some(relay_tx);
@@ -130,7 +141,7 @@ impl WebSocketClientRunner {
     async fn handle_message<S>(
         &mut self,
         msg: Message,
-        writer: &mut SplitSink<WebSocketStream<S>, Message>,
+        writer: &mut SplitSink<WebSocketStream<super::site::Rewind<&mut S>>, Message>,
         client: &ProxyClientHandle,
     ) -> anyhow::Result<bool>
     where

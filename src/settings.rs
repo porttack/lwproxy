@@ -79,6 +79,17 @@ pub struct Settings {
     /// How often, in seconds, to write a STATS line to the log. 0 turns it off.
     #[serde(default = "default_stats_interval")]
     pub stats_interval_secs: u64,
+    /// A folder of static files, served on the WebSocket listeners' ports to any request that is
+    /// not a WebSocket upgrade. With it, one address gives a classroom page and the proxy.
+    #[serde(default)]
+    pub site_dir: Option<path::PathBuf>,
+    /// The file served for "/" from `site_dir`.
+    #[serde(default = "default_site_index")]
+    pub site_index: String,
+}
+
+fn default_site_index() -> String {
+    "index.html".to_string()
 }
 
 fn default_stats_interval() -> u64 {

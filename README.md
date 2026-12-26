@@ -74,3 +74,16 @@ passing a reliable packet to the browser to the browser's acknowledgement of it,
 packet waited in the proxy's queue. It works with or without `local_acks`. No player names are ever seen or
 written, only addresses. `tools/telemetry/summarize.mjs` in luanti-classroom turns these lines and the
 server's into a table.
+### One address for the page and the proxy
+
+`site_dir` (a top-level setting) serves a folder of static files on the WebSocket listener's port, to any
+request that is not a WebSocket upgrade. `site_index` names the file served for `/` (default `index.html`).
+With a `wss` listener and the luanti-wasm `www/` folder, `https://host:30000/` is the sign-in page and the proxy
+at once, under one certificate. Files are sent with the two cross-origin isolation headers the game needs
+(Cross-Origin-Opener-Policy and Cross-Origin-Embedder-Policy). It answers GET and HEAD only, one request per
+connection, with no range requests, and refuses paths that leave the folder. It is meant for a classroom page,
+not as a general web server.
+
+    site_dir = "/path/to/luanti-wasm/www"
+    site_index = "classroom.html"
+
