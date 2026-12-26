@@ -21,6 +21,14 @@ pub struct ServeConfig {
     pub tls_key: Option<path::PathBuf>,
 }
 
+/// An ordinary Luanti server, on a real UDP address, that browsers may reach through this proxy.
+/// A browser that DIALs `port` on the proxy is connected to `target`, and nothing else.
+#[derive(Debug, Deserialize)]
+pub struct UpstreamConfig {
+    pub port: u16,
+    pub target: SocketAddr,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct HttpProxyConfig {
     pub allowed_hosts: Vec<String>,
@@ -51,6 +59,9 @@ pub struct Settings {
     pub http_proxy: HttpProxyConfig,
     // Ports used to let desktop Luanti reach a game hosted in a browser
     pub invite: Option<InviteConfig>,
+    // Real Luanti servers that browsers may reach, one entry per server. Empty by default.
+    #[serde(default)]
+    pub upstream: Vec<UpstreamConfig>,
 }
 
 impl Settings {

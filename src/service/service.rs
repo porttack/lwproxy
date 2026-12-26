@@ -17,6 +17,8 @@ use crate::service::net::code::JoinCode;
 use crate::service::net::code::Passcode;
 use crate::service::net::code::PROXY_ADDRESS;
 use crate::service::net::network::Network;
+use crate::service::net::upstream;
+use crate::settings::Settings;
 
 use super::client::ClientId;
 use super::client::ProxyClient;
@@ -97,6 +99,11 @@ impl ProxyServiceHandle {
         ip: IpAddr,
         relay_tx: UnboundedSender<Bytes>,
     ) -> anyhow::Result<ProxyLease> {
+        // A port that belongs to a configured upstream server is bridged to it.
+        if let Some(up) = Settings::get().upstream.iter().find(|u| u.port == port) {
+            log::info!("DIAL {} from {} bridged to {}", port, ip, up.target);
+            return upstream::connect(up.target, relay_tx).await;
+        }
         let guard = self.inner.lock().await;
         guard.network.dial(port, ip, relay_tx)
     }

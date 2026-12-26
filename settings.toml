@@ -44,3 +44,12 @@ allowed_hosts = [
   "servers.luanti.org",
   "cdn.content.luanti.org",
 ]
+
+# A real Luanti server that browsers may reach through this proxy, such as the one in a
+# classroom. A browser that dials `port` on the proxy is connected, over UDP, to `target`
+# and to nothing else. Add one block per server. With none, browsers can only reach games
+# that other browsers have opened.
+#[[upstream]]
+#port = 30000
+#target = "127.0.0.1:30000"
+
