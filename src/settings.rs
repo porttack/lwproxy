@@ -76,6 +76,13 @@ pub struct Settings {
     // Real Luanti servers that browsers may reach, one entry per server. Empty by default.
     #[serde(default)]
     pub upstream: Vec<UpstreamConfig>,
+    /// How often, in seconds, to write a STATS line to the log. 0 turns it off.
+    #[serde(default = "default_stats_interval")]
+    pub stats_interval_secs: u64,
+}
+
+fn default_stats_interval() -> u64 {
+    30
 }
 
 impl Settings {

@@ -44,6 +44,12 @@ async fn main() -> anyhow::Result<()> {
 
     let mut join_handles: Vec<JoinHandle<()>> = Vec::new();
 
+    if settings.stats_interval_secs > 0 {
+        join_handles.push(tokio::spawn(service::net::stats::report_loop(
+            std::time::Duration::from_secs(settings.stats_interval_secs),
+        )));
+    }
+
     for serve in settings.serve.iter() {
         match serve.protocol.as_str() {
             "ws" => {

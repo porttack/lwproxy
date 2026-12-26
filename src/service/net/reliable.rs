@@ -29,16 +29,34 @@ const CHANNELS: usize = 3;
 const REMEMBER: usize = 4096;
 const EMPTY: u32 = u32::MAX;
 
+use std::time::{Duration, Instant};
+
+/// One remembered sequence number: which one, and when it was passed on (milliseconds since the
+/// filter was made), or `SAMPLED` once its round trip has been measured.
+#[derive(Clone, Copy)]
+struct Slot {
+    seq: u32,
+    at_ms: u32,
+    /// Whether the proxy acknowledged this packet itself.
+    acked: bool,
+}
+
+const SAMPLED: u32 = u32::MAX;
+
 pub struct Filter {
+    /// Whether to acknowledge here (and drop copies and the browser's acknowledgements), or only to
+    /// watch the packets go by and time them.
+    local: bool,
+    base: Instant,
     /// The client's peer id, once the server has told it. Until then nothing is acknowledged.
     peer: u16,
-    /// For each channel, the sequence numbers acknowledged lately, indexed by number % REMEMBER.
-    seen: [Vec<u32>; CHANNELS],
+    /// For each channel, the sequence numbers passed lately, indexed by number % REMEMBER.
+    seen: [Vec<Slot>; CHANNELS],
 }
 
 impl Default for Filter {
     fn default() -> Self {
-        Self { peer: 0, seen: std::array::from_fn(|_| vec![EMPTY; REMEMBER]) }
+        Self::new(true)
     }
 }
 
@@ -47,6 +65,19 @@ fn is_luanti(d: &[u8]) -> bool {
 }
 
 impl Filter {
+    pub fn new(local: bool) -> Self {
+        Filter {
+            local,
+            base: Instant::now(),
+            peer: 0,
+            seen: std::array::from_fn(|_| vec![Slot { seq: EMPTY, at_ms: SAMPLED, acked: false }; REMEMBER]),
+        }
+    }
+
+    fn now_ms(&self) -> u32 {
+        (self.base.elapsed().as_millis() as u32).min(SAMPLED - 1)
+    }
+
     /// A datagram from the server. Returns whether to pass it on to the browser, and an
     /// acknowledgement to send back to the server.
     pub fn from_server(&mut self, d: &[u8]) -> (bool, Option<[u8; 11]>) {
@@ -60,28 +91,40 @@ impl Filter {
         if d.len() >= HEADER + 7 && d[10] == 0 && d[11] == 1 {
             self.peer = u16::from_be_bytes([d[12], d[13]]);
         }
-        if self.peer == 0 {
-            // Not known yet: let the browser acknowledge this one itself.
+        let now = self.now_ms();
+        let slot = &mut self.seen[ch][seq as usize % REMEMBER];
+        let again = slot.seq == seq as u32;
+        if !again {
+            *slot = Slot { seq: seq as u32, at_ms: now, acked: false };
+        }
+        if !self.local || self.peer == 0 {
+            // Not acknowledging here, or the peer id is not known yet: the browser acknowledges.
             return (true, None);
         }
-        let slot = &mut self.seen[ch][seq as usize % REMEMBER];
-        let again = *slot == seq as u32;
-        *slot = seq as u32;
+        slot.acked = true;
         let p = self.peer.to_be_bytes();
         let s = seq.to_be_bytes();
         let ack = [0x4f, 0x45, 0x74, 0x03, p[0], p[1], ch as u8, 0, 0, s[0], s[1]];
         (!again, Some(ack))
     }
 
-    /// A datagram from the browser. Returns whether to pass it on to the server. The
-    /// browser's acknowledgement of a packet the proxy has already acknowledged is dropped.
-    pub fn from_client(&mut self, d: &[u8]) -> bool {
+    /// A datagram from the browser. Returns whether to pass it on to the server, and, if it
+    /// acknowledges a packet that was passed to the browser, how long that took. When acknowledging
+    /// here, the browser's acknowledgement of a packet the proxy has already acknowledged is dropped.
+    pub fn from_client(&mut self, d: &[u8]) -> (bool, Option<Duration>) {
         if !is_luanti(d) || d.len() < HEADER + 4 || d[HEADER] != 0 || d[HEADER + 1] != 0 {
-            return true;
+            return (true, None);
         }
         let ch = d[6] as usize;
         let seq = u16::from_be_bytes([d[9], d[10]]);
-        self.seen[ch][seq as usize % REMEMBER] != seq as u32
+        let now = self.now_ms();
+        let slot = &mut self.seen[ch][seq as usize % REMEMBER];
+        if slot.seq != seq as u32 {
+            return (true, None);
+        }
+        let rtt = (slot.at_ms != SAMPLED).then(|| Duration::from_millis(now.saturating_sub(slot.at_ms) as u64));
+        slot.at_ms = SAMPLED;
+        (!slot.acked, rtt)
     }
 }
 
@@ -115,7 +158,7 @@ mod tests {
         let mut f = Filter::default();
         assert_eq!(f.from_server(&reliable(0, 65500, 9)), (true, None));
         // so the browser's own acknowledgement goes through
-        assert!(f.from_client(&client_ack(0, 0, 65500)));
+        assert!(f.from_client(&client_ack(0, 0, 65500)).0);
     }
 
     #[test]
@@ -150,11 +193,11 @@ mod tests {
         let mut f = Filter::default();
         f.from_server(&set_peer_id(65500, 7));
         f.from_server(&reliable(0, 10, 1));
-        assert!(!f.from_client(&client_ack(7, 0, 10)));
+        assert!(!f.from_client(&client_ack(7, 0, 10)).0);
         // the server's own packet number 11 was never acknowledged here
-        assert!(f.from_client(&client_ack(7, 0, 11)));
+        assert!(f.from_client(&client_ack(7, 0, 11)).0);
         // and channel 1 is a different counter
-        assert!(f.from_client(&client_ack(7, 1, 10)));
+        assert!(f.from_client(&client_ack(7, 1, 10)).0);
     }
 
     #[test]
@@ -164,10 +207,10 @@ mod tests {
         // an ordinary (unreliable) packet, type 1
         assert_eq!(f.from_server(&packet(1, 1, &[1, 0x32, 0, 0])), (true, None));
         // a ping from the browser: control type 2
-        assert!(f.from_client(&packet(7, 0, &[0, 2, 0, 0])));
+        assert!(f.from_client(&packet(7, 0, &[0, 2, 0, 0])).0);
         // not Luanti at all, and too short
         assert_eq!(f.from_server(b"hello world, not luanti"), (true, None));
-        assert!(f.from_client(b"x"));
+        assert!(f.from_client(b"x").0);
     }
 
     #[test]
@@ -178,5 +221,32 @@ mod tests {
             assert!(f.from_server(&reliable(0, seq, 1)).0, "{}", seq);
         }
         assert!(!f.from_server(&reliable(0, 0, 1)).0);
+    }
+
+    #[test]
+    fn the_time_to_an_acknowledgement_is_measured() {
+        let mut f = Filter::default();
+        f.from_server(&set_peer_id(65500, 7));
+        f.from_server(&reliable(0, 10, 1));
+        std::thread::sleep(Duration::from_millis(30));
+        let (pass, rtt) = f.from_client(&client_ack(7, 0, 10));
+        assert!(!pass);
+        assert!(rtt.unwrap() >= Duration::from_millis(30));
+        // a second acknowledgement of the same packet is not a new sample
+        assert_eq!(f.from_client(&client_ack(7, 0, 10)).1, None);
+        // and one for a packet never passed on gives none
+        assert_eq!(f.from_client(&client_ack(7, 0, 99)).1, None);
+    }
+
+    #[test]
+    fn a_filter_that_only_watches_changes_nothing() {
+        let mut f = Filter::new(false);
+        assert_eq!(f.from_server(&set_peer_id(65500, 7)), (true, None));
+        assert_eq!(f.from_server(&reliable(0, 10, 1)), (true, None));
+        // a copy still passes: the browser will drop it, as before
+        assert_eq!(f.from_server(&reliable(0, 10, 1)), (true, None));
+        let (pass, rtt) = f.from_client(&client_ack(7, 0, 10));
+        assert!(pass, "the acknowledgement goes on to the server");
+        assert!(rtt.is_some());
     }
 }

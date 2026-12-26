@@ -62,3 +62,15 @@ resends went from about 122,000 to none, and the bytes sent fell by 40%. The tim
 first 30 seconds after joining fell from a 99th percentile of 10.8 s to 2.1 s at 1 Mbit/s. The queue limit
 made no measurable difference at those loads; the proxy's memory stayed near 15 MB without it. It has not
 been tried with 100 or more clients.
+
+### Telemetry
+
+Every `stats_interval_secs` (default 30, 0 turns it off, set at the top of the settings file) the proxy writes
+a `STATS {json}` line to its log: bridged links open, kilobytes each way since the last line, repeated
+packets dropped, acknowledgements held, unreliable packets dropped, the largest queue for one browser, and the
+round trip to the browsers (median, 90th percentile, worst), with the three worst connections by address.
+When a link closes it writes a `LINK {json}` line with that link's totals. The round trip is the time from
+passing a reliable packet to the browser to the browser's acknowledgement of it, so it includes the time the
+packet waited in the proxy's queue. It works with or without `local_acks`. No player names are ever seen or
+written, only addresses. `tools/telemetry/summarize.mjs` in luanti-classroom turns these lines and the
+server's into a table.

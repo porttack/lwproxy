@@ -215,7 +215,7 @@ impl<'a> CommandProcessor<'a> {
                 let port: u16 = tokens[1].parse().context("Bad port in DIALCH")?;
                 let channel: u8 = tokens[3].parse().context("Bad channel in DIALCH")?;
                 let relay = relay_tx.as_ref().unwrap().clone();
-                match self.service.dial_channel(port, tokens[2], channel, relay).await {
+                match self.service.dial_channel(port, self.client.remote_addr().ip(), tokens[2], channel, relay).await {
                     Ok(lease) => {
                         relay_tx.take();
                         new_lease = Some(lease);

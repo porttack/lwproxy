@@ -11,6 +11,7 @@
 //!
 //! The target is whatever the settings file says. A browser cannot choose it.
 
+use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
@@ -26,8 +27,9 @@ use tokio::task::JoinHandle;
 use crate::service::lease::LeaseHandler;
 use crate::service::lease::ProxyLease;
 use crate::service::net::reliable::Filter;
+use crate::service::net::stats::{self, LinkStats};
 
-type SharedFilter = Option<Arc<std::sync::Mutex<Filter>>>;
+type SharedFilter = Arc<std::sync::Mutex<Filter>>;
 
 /// How a bridge to the server behaves. See `UpstreamConfig` for what each setting means.
 #[derive(Clone, Copy, Debug)]
@@ -43,14 +45,18 @@ impl Default for Options {
 }
 
 fn new_filter(opts: Options) -> SharedFilter {
-    opts.local_acks.then(|| Arc::new(std::sync::Mutex::new(Filter::default())))
+    Arc::new(std::sync::Mutex::new(Filter::new(opts.local_acks)))
 }
 
-fn from_client(filter: &SharedFilter, data: &[u8]) -> bool {
-    match filter {
-        Some(f) => f.lock().unwrap().from_client(data),
-        None => true,
+/// A datagram from the browser: whether to pass it on to the server. Counts it, and times the
+/// acknowledgement if it is one.
+fn from_client(filter: &SharedFilter, stats: &LinkStats, data: &[u8]) -> bool {
+    stats.from_browser.fetch_add(data.len() as u64, Ordering::Relaxed);
+    let (pass, rtt) = filter.lock().unwrap().from_client(data);
+    if let Some(rtt) = rtt {
+        stats.rtt(rtt);
     }
+    pass
 }
 
 /// A datagram on its way to the browser. The count of bytes waiting goes down when the
@@ -86,16 +92,20 @@ const MAX_HELD: usize = 4096;
 /// It sends the held acknowledgements when the queue is half empty.
 struct Pacer {
     filter: SharedFilter,
+    local: bool,
+    stats: Arc<LinkStats>,
     queued: Arc<AtomicUsize>,
     limit: usize,
     held: std::collections::VecDeque<[u8; 11]>,
 }
 
 impl Pacer {
-    fn new(opts: Options) -> (Self, SharedFilter) {
+    fn new(opts: Options, stats: Arc<LinkStats>) -> (Self, SharedFilter) {
         let filter = new_filter(opts);
         let pacer = Pacer {
             filter: filter.clone(),
+            local: opts.local_acks,
+            stats,
             queued: Arc::new(AtomicUsize::new(0)),
             limit: opts.queue_kb.max(1) * 1024,
             held: Default::default(),
@@ -104,23 +114,27 @@ impl Pacer {
     }
 
     fn wrap(&self, data: &[u8]) -> Bytes {
-        self.queued.fetch_add(data.len(), Ordering::Relaxed);
+        let now = self.queued.fetch_add(data.len(), Ordering::Relaxed) + data.len();
+        self.stats.queue(now);
+        self.stats.to_browser.fetch_add(data.len() as u64, Ordering::Relaxed);
         Bytes::from_owner(Counted { data: data.to_vec(), queued: self.queued.clone() })
     }
 
     /// A datagram from the server. Returns what to pass on to the browser, if anything.
     async fn on_server(&mut self, socket: &UdpSocket, data: &[u8]) -> Option<Bytes> {
-        let Some(filter) = &self.filter else {
-            return Some(Bytes::copy_from_slice(data));
-        };
-        let (pass, ack) = filter.lock().unwrap().from_server(data);
+        let (pass, ack) = self.filter.lock().unwrap().from_server(data);
+        if !self.local {
+            return Some(self.wrap(data));
+        }
         let busy = self.queued.load(Ordering::Relaxed) > self.limit;
         // type 1 is an unreliable packet, type 2 a split one
         if busy && data.len() > 7 && (data[7] == 1 || data[7] == 2) {
+            self.stats.unreliable_dropped.fetch_add(1, Ordering::Relaxed);
             return None;
         }
         if let Some(ack) = ack {
             if busy {
+                self.stats.acks_held.fetch_add(1, Ordering::Relaxed);
                 if self.held.len() >= MAX_HELD {
                     self.held.pop_front();
                 }
@@ -129,7 +143,11 @@ impl Pacer {
                 let _ = socket.send(&ack).await;
             }
         }
-        pass.then(|| self.wrap(data))
+        if !pass {
+            self.stats.dups.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        Some(self.wrap(data))
     }
 
     /// Send the held acknowledgements if the queue has gone down far enough.
@@ -164,6 +182,7 @@ static OPEN_LINKS: AtomicUsize = AtomicUsize::new(0);
 pub async fn connect(
     target: SocketAddr,
     opts: Options,
+    ip: IpAddr,
     relay: UnboundedSender<Bytes>,
 ) -> anyhow::Result<ProxyLease> {
     if OPEN_LINKS.fetch_add(1, Ordering::Relaxed) >= MAX_LINKS {
@@ -171,7 +190,7 @@ pub async fn connect(
         anyhow::bail!("Too many links to the upstream server ({} open)", MAX_LINKS);
     }
     // From here on, the handler gives the slot back when it is dropped.
-    let handler = open(target, opts, relay).await;
+    let handler = open(target, opts, ip, relay).await;
     match handler {
         Ok(h) => Ok(ProxyLease::new(h)),
         Err(err) => {
@@ -184,6 +203,7 @@ pub async fn connect(
 async fn open(
     target: SocketAddr,
     opts: Options,
+    ip: IpAddr,
     relay: UnboundedSender<Bytes>,
 ) -> anyhow::Result<UpstreamHandler> {
     let local: SocketAddr = if target.is_ipv4() {
@@ -194,7 +214,8 @@ async fn open(
     let socket = Arc::new(UdpSocket::bind(local).await?);
     socket.connect(target).await?;
     let live = Arc::new(AtomicBool::new(true));
-    let (mut pacer, filter) = Pacer::new(opts);
+    let stats = stats::register(ip);
+    let (mut pacer, filter) = Pacer::new(opts, stats.clone());
     let reader = {
         let socket = socket.clone();
         let live = live.clone();
@@ -246,6 +267,7 @@ async fn open(
         writer,
         live,
         filter,
+        stats,
         released: AtomicBool::new(false),
     })
 }
@@ -256,6 +278,7 @@ struct UpstreamHandler {
     writer: JoinHandle<()>,
     live: Arc<AtomicBool>,
     filter: SharedFilter,
+    stats: Arc<LinkStats>,
     /// Whether this link has given back its slot in OPEN_LINKS.
     released: AtomicBool,
 }
@@ -266,6 +289,7 @@ impl UpstreamHandler {
         self.writer.abort();
         self.live.store(false, Ordering::Relaxed);
         if !self.released.swap(true, Ordering::Relaxed) {
+            self.stats.close();
             OPEN_LINKS.fetch_sub(1, Ordering::Relaxed);
         }
     }
@@ -276,7 +300,7 @@ impl LeaseHandler for UpstreamHandler {
         if data.len() > MAX_DATAGRAM {
             return Ok(());
         }
-        if !from_client(&self.filter, &data) {
+        if !from_client(&self.filter, &self.stats, &data) {
             return Ok(());
         }
         // UDP is allowed to lose a datagram. If the queue is full, drop this one.
@@ -320,6 +344,7 @@ struct Session {
     attached: AtomicUsize,
     live: Arc<AtomicBool>,
     filter: SharedFilter,
+    stats: Arc<LinkStats>,
 }
 
 static SESSIONS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Arc<Session>>>> =
@@ -330,6 +355,7 @@ static SESSIONS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<
 pub async fn connect_channel(
     target: SocketAddr,
     opts: Options,
+    ip: IpAddr,
     token: &str,
     channel: u8,
     relay: UnboundedSender<Bytes>,
@@ -347,7 +373,7 @@ pub async fn connect_channel(
                 OPEN_LINKS.fetch_sub(1, Ordering::Relaxed);
                 anyhow::bail!("Too many links to the upstream server ({} open)", MAX_LINKS);
             }
-            let made = match open_session(target, opts, token).await {
+            let made = match open_session(target, opts, ip, token).await {
                 Ok(s) => s,
                 Err(err) => {
                     OPEN_LINKS.fetch_sub(1, Ordering::Relaxed);
@@ -360,6 +386,7 @@ pub async fn connect_channel(
                 Some(winner) => {
                     made.reader.abort();
                     made.writer.abort();
+                    made.stats.close();
                     OPEN_LINKS.fetch_sub(1, Ordering::Relaxed);
                     winner.clone()
                 }
@@ -379,7 +406,7 @@ pub async fn connect_channel(
     Ok(ProxyLease::new(ChannelHandler { session, channel, released: AtomicBool::new(false) }))
 }
 
-async fn open_session(target: SocketAddr, opts: Options, token: &str) -> anyhow::Result<Arc<Session>> {
+async fn open_session(target: SocketAddr, opts: Options, ip: IpAddr, token: &str) -> anyhow::Result<Arc<Session>> {
     let local: SocketAddr = if target.is_ipv4() { "0.0.0.0:0".parse()? } else { "[::]:0".parse()? };
     let socket = Arc::new(UdpSocket::bind(local).await?);
     socket.connect(target).await?;
@@ -397,7 +424,8 @@ async fn open_session(target: SocketAddr, opts: Options, token: &str) -> anyhow:
     };
     // The reader needs the session's relays, which belong to the Session being built, so they are shared.
     let relays: Arc<std::sync::Mutex<[Option<UnboundedSender<Bytes>>; CHANNELS]>> = Arc::new(Default::default());
-    let (mut pacer, filter) = Pacer::new(opts);
+    let stats = stats::register(ip);
+    let (mut pacer, filter) = Pacer::new(opts, stats.clone());
     let reader = {
         let relays = relays.clone();
         let live = live.clone();
@@ -434,7 +462,7 @@ async fn open_session(target: SocketAddr, opts: Options, token: &str) -> anyhow:
             live.store(false, Ordering::Relaxed);
         })
     };
-    Ok(Arc::new(Session { token: token.to_string(), out, relays, reader, writer, attached: AtomicUsize::new(0), live, filter }))
+    Ok(Arc::new(Session { token: token.to_string(), out, relays, reader, writer, attached: AtomicUsize::new(0), live, filter, stats }))
 }
 
 struct ChannelHandler {
@@ -454,6 +482,7 @@ impl ChannelHandler {
             self.session.reader.abort();
             self.session.writer.abort();
             self.session.live.store(false, Ordering::Relaxed);
+            self.session.stats.close();
             SESSIONS.lock().unwrap().remove(&self.session.token);
             OPEN_LINKS.fetch_sub(1, Ordering::Relaxed);
         }
@@ -465,7 +494,7 @@ impl LeaseHandler for ChannelHandler {
         if data.len() > MAX_DATAGRAM {
             return Ok(());
         }
-        if !from_client(&self.session.filter, &data) {
+        if !from_client(&self.session.filter, &self.session.stats, &data) {
             return Ok(());
         }
         let _ = self.session.out.try_send(data);
@@ -492,6 +521,8 @@ mod tests {
     use std::time::Duration;
     use tokio::sync::mpsc::unbounded_channel;
 
+    const LOCAL: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
     /// The tests share OPEN_LINKS, so they run one at a time.
     static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -505,7 +536,7 @@ mod tests {
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let target = server.local_addr().unwrap();
         let (tx, mut rx) = unbounded_channel();
-        let lease = connect(target, Options { local_acks: true, ..Options::default() }, tx).await.unwrap();
+        let lease = connect(target, Options { local_acks: true, ..Options::default() }, LOCAL, tx).await.unwrap();
         lease.send(Bytes::from_static(b"open the link")).unwrap();
         let mut buf = [0u8; 64];
         let (_, from) = server.recv_from(&mut buf).await.unwrap();
@@ -552,7 +583,7 @@ mod tests {
         let target = server.local_addr().unwrap();
         let (tx, mut rx) = unbounded_channel();
         let opts = Options { local_acks: true, queue_kb: 1 };
-        let lease = connect(target, opts, tx).await.unwrap();
+        let lease = connect(target, opts, LOCAL, tx).await.unwrap();
         lease.send(Bytes::from_static(b"open the link")).unwrap();
         let mut buf = [0u8; 2048];
         let (_, from) = server.recv_from(&mut buf).await.unwrap();
@@ -599,7 +630,7 @@ mod tests {
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let target = server.local_addr().unwrap();
         let (tx, mut rx) = unbounded_channel();
-        let lease = connect(target, Options::default(), tx).await.unwrap();
+        let lease = connect(target, Options::default(), LOCAL, tx).await.unwrap();
 
         lease.send(Bytes::from_static(b"hello server")).unwrap();
         let mut buf = [0u8; 64];
@@ -626,8 +657,8 @@ mod tests {
         let target = server.local_addr().unwrap();
         let (tx_a, mut rx_a) = unbounded_channel();
         let (tx_b, mut rx_b) = unbounded_channel();
-        let a = connect(target, Options::default(), tx_a).await.unwrap();
-        let b = connect(target, Options::default(), tx_b).await.unwrap();
+        let a = connect(target, Options::default(), LOCAL, tx_a).await.unwrap();
+        let b = connect(target, Options::default(), LOCAL, tx_b).await.unwrap();
 
         a.send(Bytes::from_static(b"from a")).unwrap();
         b.send(Bytes::from_static(b"from b")).unwrap();
@@ -656,8 +687,8 @@ mod tests {
         let token = "aaaaaaaaaaaaaaaaaaaaaaaa";
         let (tx0, mut rx0) = unbounded_channel();
         let (tx2, mut rx2) = unbounded_channel();
-        let c0 = connect_channel(target, Options::default(), token, 0, tx0).await.unwrap();
-        let c2 = connect_channel(target, Options::default(), token, 2, tx2).await.unwrap();
+        let c0 = connect_channel(target, Options::default(), LOCAL, token, 0, tx0).await.unwrap();
+        let c2 = connect_channel(target, Options::default(), LOCAL, token, 2, tx2).await.unwrap();
 
         // both connections reach the server from the same address
         c0.send(Bytes::from_static(b"\x4f\x45\x74\x03\0\x01\0from0")).unwrap();
@@ -692,13 +723,13 @@ mod tests {
         let (b, _rb) = unbounded_channel();
         let (c, _rc) = unbounded_channel();
         let (d, _rd) = unbounded_channel();
-        let l0 = connect_channel(target, Options::default(), token, 0, a).await.unwrap();
-        assert!(connect_channel(target, Options::default(), token, 0, b).await.is_err(), "channel 0 is taken");
-        assert!(connect_channel(target, Options::default(), token, 3, c).await.is_err(), "no channel 3");
-        assert!(connect_channel(target, Options::default(), "short", 1, d).await.is_err(), "token too short");
+        let l0 = connect_channel(target, Options::default(), LOCAL, token, 0, a).await.unwrap();
+        assert!(connect_channel(target, Options::default(), LOCAL, token, 0, b).await.is_err(), "channel 0 is taken");
+        assert!(connect_channel(target, Options::default(), LOCAL, token, 3, c).await.is_err(), "no channel 3");
+        assert!(connect_channel(target, Options::default(), LOCAL, "short", 1, d).await.is_err(), "token too short");
         assert_eq!(OPEN_LINKS.load(Ordering::Relaxed), before + 1, "one session is one slot");
         let (e, _re) = unbounded_channel();
-        let l1 = connect_channel(target, Options::default(), token, 1, e).await.unwrap();
+        let l1 = connect_channel(target, Options::default(), LOCAL, token, 1, e).await.unwrap();
         assert_eq!(OPEN_LINKS.load(Ordering::Relaxed), before + 1);
         drop(l0);
         assert_eq!(OPEN_LINKS.load(Ordering::Relaxed), before + 1, "one connection is still there");
@@ -714,7 +745,7 @@ mod tests {
         let target = server.local_addr().unwrap();
         let before = OPEN_LINKS.load(Ordering::Relaxed);
         let (tx, _rx) = unbounded_channel();
-        let lease = connect(target, Options::default(), tx).await.unwrap();
+        let lease = connect(target, Options::default(), LOCAL, tx).await.unwrap();
         assert_eq!(OPEN_LINKS.load(Ordering::Relaxed), before + 1);
         drop(lease);
         assert_eq!(OPEN_LINKS.load(Ordering::Relaxed), before);
