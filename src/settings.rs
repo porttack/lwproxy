@@ -47,6 +47,17 @@ fn default_queue_kb() -> usize {
 pub struct HttpProxyConfig {
     pub allowed_hosts: Vec<String>,
 }
+/// Another web server whose pages share this address and certificate: requests under `prefix`
+/// are passed to it, over plain HTTP, with the prefix taken off. It is told the caller's
+/// address in X-Forwarded-For. Only used with `site_dir`.
+#[derive(Debug, Deserialize)]
+pub struct ForwardConfig {
+    /// Such as "/dashboard/". It starts and ends with a slash.
+    pub prefix: String,
+    /// Keep this on this computer (127.0.0.1): the connection to it is not encrypted.
+    pub target: SocketAddr,
+}
+
 /// The internet-facing UDP ports for desktop/android clients
 #[derive(Debug, Deserialize)]
 pub struct InviteConfig {
@@ -83,6 +94,9 @@ pub struct Settings {
     /// not a WebSocket upgrade. With it, one address gives a classroom page and the proxy.
     #[serde(default)]
     pub site_dir: Option<path::PathBuf>,
+    /// Part of the site that comes from another web server instead of the folder.
+    #[serde(default)]
+    pub forward: Option<ForwardConfig>,
     /// The file served for "/" from `site_dir`.
     #[serde(default = "default_site_index")]
     pub site_index: String,
@@ -102,6 +116,13 @@ impl Settings {
             .add_source(config::File::from(path))
             .build()?;
         let settings: Settings = settings.try_deserialize()?;
+        if let Some(forward) = &settings.forward {
+            let p = &forward.prefix;
+            anyhow::ensure!(
+                p.len() > 2 && p.starts_with('/') && p.ends_with('/'),
+                "forward.prefix must look like \"/dashboard/\""
+            );
+        }
         SETTINGS.get_or_init(|| Arc::new(settings));
         Ok(())
     }

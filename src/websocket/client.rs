@@ -22,6 +22,7 @@ pub struct WebSocketClientRunner {
     service: ProxyServiceHandle,
     tls: Option<TlsAcceptor>,
     stream: Option<TcpStream>,
+    peer: std::net::IpAddr,
     relay_tx: Option<UnboundedSender<Bytes>>,
     lease: Option<ProxyLease>,
 }
@@ -32,6 +33,7 @@ impl WebSocketClientRunner {
             service,
             tls,
             stream: Some(stream),
+            peer: std::net::Ipv4Addr::UNSPECIFIED.into(),
             relay_tx: None,
             lease: None,
         }
@@ -41,6 +43,7 @@ impl WebSocketClientRunner {
         tokio::spawn(async move {
             let mut this = self;
             let remote_addr = this.stream.as_ref().unwrap().peer_addr().unwrap();
+            this.peer = remote_addr.ip();
             let client = this.service.new_client("WebSocket", remote_addr).await;
             let result = this.run_inner(&client).await;
             this.service.remove_client(client, result.err()).await;
@@ -50,12 +53,13 @@ impl WebSocketClientRunner {
     async fn run_inner(&mut self, client: &ProxyClientHandle) -> anyhow::Result<()> {
         let mut stream = self.stream.take().unwrap();
         // Do TLS handshake if needed
-        if self.tls.is_some() {
+        let https = self.tls.is_some();
+        if https {
             let tls = self.tls.take().unwrap();
             let mut tls_stream = tls.accept(&mut stream).await?;
-            self.run_client(&mut tls_stream, client).await?;
+            self.run_client(&mut tls_stream, https, client).await?;
         } else {
-            self.run_client(&mut stream, client).await?;
+            self.run_client(&mut stream, https, client).await?;
         };
         Ok(())
     }
@@ -63,6 +67,7 @@ impl WebSocketClientRunner {
     async fn run_client<S>(
         &mut self,
         stream: &mut S,
+        https: bool,
         client: &ProxyClientHandle,
     ) -> anyhow::Result<()>
     where
@@ -74,7 +79,17 @@ impl WebSocketClientRunner {
         if let Some(root) = &settings.site_dir {
             pre = super::site::read_head(stream).await?;
             if !super::site::is_websocket(&pre) {
-                super::site::serve(root, &settings.site_index, &pre, stream).await?;
+                use super::site::Route;
+                match &settings.forward {
+                    Some(f) if super::site::route(&pre, &f.prefix) == Route::Forward => {
+                        super::site::forward(&f.prefix, f.target, pre, self.peer, https, stream)
+                            .await?;
+                    }
+                    Some(f) if super::site::route(&pre, &f.prefix) == Route::Redirect => {
+                        super::site::redirect(&f.prefix, stream).await?;
+                    }
+                    _ => super::site::serve(root, &settings.site_index, &pre, stream).await?,
+                }
                 return Ok(());
             }
         }

@@ -87,3 +87,12 @@ not as a general web server.
     site_dir = "/path/to/luanti-wasm/www"
     site_index = "classroom.html"
 
+`[forward]` passes requests under one path to another web server on the same computer, so it shares the
+address and the certificate. Those requests may also be POST, with a body of 64 KB at most. The prefix is
+taken off the path, and the caller's address is sent in `X-Forwarded-For`. The connection to that server is
+plain HTTP, so keep it on 127.0.0.1.
+
+    [forward]
+    prefix = "/dashboard/"
+    target = "127.0.0.1:30067"
+
